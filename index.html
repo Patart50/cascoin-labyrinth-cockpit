@@ -1,0 +1,599 @@
+<!--
+===============================================================================
+Fichier         : index.html (Cascoin — Cockpit Labyrinthe Live)
+Backend associé : cascoin_labyrinth_proxy.py (port 8067 / client_name Redis : cascoin_labyrinth_proxy)
+Rôle            : Interface temps réel du Minage Labyrinthe Cascoin Core v3.3+
+                  avec labyrinthe pleine largeur (31x15), suivi BCT et console
+                  debug.log en bas de page.
+===============================================================================
+-->
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cascoin — Cockpit Labyrinthe Live</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%A7%80%3C/text%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg: #0b0f14;
+      --panel: #121923;
+      --panel-2: #182230;
+      --border: #253447;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --green: #22c55e;
+      --gold: #f59e0b;
+      --cyan: #38bdf8;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, monospace;
+      background: var(--bg); color: var(--text); padding: 16px; line-height: 1.45;
+    }
+    .wrap { max-width: 1440px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; background: var(--panel); border: 1px solid var(--border);
+      border-radius: 12px; padding: 14px 18px;
+    }
+    .title { display: flex; align-items: center; gap: 10px; font-size: 1.12rem; font-weight: 700; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .badge {
+      font-size: 0.8rem; padding: 5px 10px; border-radius: 999px;
+      background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+    }
+    .badge.ok { color: var(--green); border-color: rgba(34,197,94,.45); }
+    .badge.warn { color: var(--gold); border-color: rgba(245,158,11,.45); }
+    .badge.err { color: var(--red); border-color: rgba(239,68,68,.45); }
+
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .card {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 12px; padding: 14px 16px;
+    }
+    .card .label { font-size: 0.76rem; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+    .card .val { font-size: 1.48rem; font-weight: 700; margin-top: 4px; color: var(--text); }
+    .card .sub { font-size: 0.8rem; color: var(--muted); margin-top: 4px; }
+    .val.green { color: var(--green); }
+    .val.gold { color: var(--gold); }
+    .val.cyan { color: var(--cyan); }
+
+    .panel-head {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; margin-bottom: 12px; flex-wrap: wrap;
+    }
+    .panel-head h2 { font-size: 0.96rem; font-weight: 600; }
+    .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    button {
+      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+      padding: 6px 11px; border-radius: 8px; cursor: pointer; font-size: 0.8rem;
+    }
+    button:hover { border-color: var(--green); color: var(--green); }
+    button.gold:hover { border-color: var(--gold); color: var(--gold); }
+    input[type="number"] {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 3px 7px; width: 112px; font-size: 0.8rem;
+    }
+
+    .canvas-box { position: relative; width: 100%; background: #070b10; border-radius: 10px; overflow: hidden; border: 1px solid var(--border); }
+    canvas { display: block; width: 100%; height: 540px; }
+    @media (max-width: 900px) { canvas { height: 380px; } }
+    .legend {
+      display: flex; gap: 16px; font-size: 0.78rem; color: var(--muted);
+      margin-top: 10px; flex-wrap: wrap;
+    }
+    .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
+    .toast {
+      position: absolute; bottom: 14px; left: 14px; right: 14px;
+      background: rgba(11,15,20,0.92); border: 1px solid var(--cyan);
+      color: var(--text); padding: 9px 14px; border-radius: 8px; font-size: 0.84rem;
+      display: flex; justify-content: space-between; align-items: center;
+      opacity: 0; transform: translateY(6px); transition: all .25s ease; pointer-events: none;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.win { border-color: var(--gold); color: var(--gold); }
+
+    table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.74rem; text-transform: uppercase; }
+    .pill {
+      display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 0.74rem; font-weight: 600;
+      background: rgba(34,197,94,.16); color: var(--green);
+    }
+    .pill.immature { background: rgba(245,158,11,.18); color: var(--gold); }
+    .pill.expired { background: rgba(239,68,68,.16); color: var(--red); }
+    .bar-wrap { width: 160px; height: 6px; background: #1e293b; border-radius: 999px; overflow: hidden; margin-top: 5px; }
+    .bar-fill { height: 100%; border-radius: 999px; background: var(--green); }
+    .bar-fill.immature { background: var(--gold); }
+
+    .logs {
+      background: #070b10; border: 1px solid var(--border); border-radius: 10px;
+      height: 240px; overflow-y: auto; padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.76rem; line-height: 1.5;
+    }
+    .log-line { white-space: pre-wrap; word-break: break-all; margin-bottom: 3px; color: #9fb0c3; }
+    .log-line.tip { color: var(--cyan); }
+    .log-line.mice { color: var(--green); }
+    .log-line.err { color: var(--red); }
+    .muted { color: var(--muted); font-size: 0.8rem; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="title">🧀 Cascoin — Cockpit Labyrinthe Live <span class="badge">Port 8067</span></div>
+      <div class="badges">
+        <span id="badge-rpc" class="badge">Connexion...</span>
+        <span id="badge-height" class="badge">Bloc #—</span>
+        <span id="badge-peers" class="badge">Pairs : —</span>
+        <span id="badge-lock" class="badge">Wallet : —</span>
+        <span id="badge-scan" class="badge">Scan : —</span>
+      </div>
+    </header>
+
+    <section class="kpis">
+      <div class="card">
+        <div class="label">Souris actives (Adventure)</div>
+        <div id="kpi-mice" class="val green">—</div>
+        <div id="kpi-mice-sub" class="sub">Prochaine expiration : —</div>
+      </div>
+      <div class="card">
+        <div class="label">En maturation (Resting)</div>
+        <div id="kpi-immature-mice" class="val gold">—</div>
+        <div id="kpi-prep-sub" class="sub">Prochaine activation : —</div>
+      </div>
+      <div class="card">
+        <div class="label">Solde / Récompenses</div>
+        <div id="kpi-balance" class="val">—</div>
+        <div id="kpi-rewards" class="sub">0 bloc · 0 CAS gagnés</div>
+      </div>
+      <div class="card">
+        <div class="label">Chance 14 j / Délai moyen</div>
+        <div id="kpi-prob" class="val cyan">—</div>
+        <div class="sub">
+          Réseau :
+          <input id="net-mice-input" type="number" value="28547759" min="1000" step="10000" />
+          <span id="kpi-gindex"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="panel-head">
+        <h2>Labyrinthe en direct (onde radar à chaque bloc)</h2>
+        <div class="controls">
+          <button id="btn-pulse">Simuler un bloc</button>
+          <button id="btn-win" class="gold">Tester victoire (+75 CAS)</button>
+        </div>
+      </div>
+      <div class="canvas-box">
+        <canvas id="maze"></canvas>
+        <div id="toast" class="toast">
+          <span id="toast-text">En attente d'un nouveau bloc...</span>
+          <span id="toast-time"></span>
+        </div>
+      </div>
+      <div class="legend">
+        <span><span class="dot" style="background:#22c55e;"></span>Souris actives (Adventure)</span>
+        <span><span class="dot" style="background:#f59e0b;"></span>Souris en maturation (zone d'entrée)</span>
+        <span><span class="dot" style="background:#38bdf8;"></span>Onde radar à chaque nouveau bloc</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="panel-head">
+        <h2>Suivi des lots BCT — Préparation & Temps actif restant</h2>
+        <span id="bct-summary" class="muted">Chargement...</span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Statut</th>
+              <th>Souris</th>
+              <th>Temps prépa / Temps actif restant</th>
+              <th>Coût (CAS)</th>
+              <th>Blocs trouvés</th>
+              <th>Récompenses</th>
+              <th>TXID</th>
+            </tr>
+          </thead>
+          <tbody id="bct-body">
+            <tr><td colspan="7" class="muted">En attente des données RPC...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="panel-head">
+        <h2>Console temps réel (~/.cascoin/debug.log)</h2>
+        <span id="last-refresh" class="muted">Actualisation : 3 s</span>
+      </div>
+      <div id="logs" class="logs"></div>
+    </section>
+  </div>
+
+  <script>
+    const API_BASE = window.location.protocol === "file:" ? "http://127.0.0.1:8067" : "";
+
+    const fmt = (n, d = 0) => (n === null || n === undefined || Number.isNaN(Number(n)))
+      ? "—"
+      : Number(n).toLocaleString("fr-FR", { maximumFractionDigits: d, minimumFractionDigits: d });
+
+    const escapeHtml = (s) => String(s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+    // Labyrinthe large 31x15 (1 = mur, 0 = couloir, 2 = fromage central, 3 = zone de maturation)
+    const MAZE = [
+      [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+      [1,3,3,3,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1],
+      [1,3,1,3,0,1,1,1,0,1,0,1,1,1,0,1,0,1,1,1,0,1,0,1,1,1,0,1,1,0,1],
+      [1,3,1,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,1,0,1],
+      [1,0,1,0,1,1,0,1,1,1,0,1,0,1,0,1,0,1,0,1,0,1,1,1,0,1,1,0,1,0,1],
+      [1,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,0,0,0,1],
+      [1,1,1,0,1,1,0,1,0,1,1,1,0,1,1,0,1,1,0,1,1,1,0,1,0,1,1,0,1,1,1],
+      [1,0,0,0,1,0,0,0,0,1,0,0,0,0,0,2,0,0,0,0,0,1,0,0,0,0,1,0,0,0,1],
+      [1,1,1,0,1,1,0,1,0,1,1,1,0,1,1,0,1,1,0,1,1,1,0,1,0,1,1,0,1,1,1],
+      [1,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,0,0,0,0,1],
+      [1,0,1,0,1,1,0,1,1,1,0,1,0,1,0,1,0,1,0,1,0,1,1,1,0,1,1,0,1,0,1],
+      [1,0,1,0,0,1,0,0,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,0,0,1,0,0,1,0,1],
+      [1,0,1,1,0,1,1,1,0,1,0,1,1,1,0,1,0,1,1,1,0,1,0,1,1,1,0,1,1,0,1],
+      [1,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1],
+      [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]
+    ];
+    const ROWS = MAZE.length;
+    const COLS = MAZE[0].length;
+    const DIRS = [[1,0],[-1,0],[0,1],[0,-1]];
+
+    const canvas = document.getElementById("maze");
+    const ctx = canvas.getContext("2d");
+    let activeSprites = [];
+    let restingSprites = [];
+    let pulses = [];
+    let particles = [];
+    let lastHeight = null;
+    let lastBlocksFound = null;
+    let currentActiveMice = 0;
+    let toastTimer = null;
+
+    function resizeCanvas() {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      canvas.width = Math.floor(rect.width * dpr);
+      canvas.height = Math.floor(rect.height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener("resize", resizeCanvas);
+    resizeCanvas();
+
+    const OPEN_CELLS = [];
+    const REST_CELLS = [];
+    let CHEESE_POS = [Math.floor(COLS / 2), Math.floor(ROWS / 2)];
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        if (MAZE[r][c] === 0) OPEN_CELLS.push([c, r]);
+        if (MAZE[r][c] === 3) REST_CELLS.push([c, r]);
+        if (MAZE[r][c] === 2) CHEESE_POS = [c, r];
+      }
+    }
+
+    function syncVisualMice(activeCount, immatureCount) {
+      const targetAct = activeCount > 0 ? Math.min(72, Math.max(10, Math.round(Math.log2(activeCount + 1) * 4.6))) : 0;
+      while (activeSprites.length < targetAct) {
+        const [c, r] = OPEN_CELLS[Math.floor(Math.random() * OPEN_CELLS.length)];
+        activeSprites.push({
+          x: c, y: r, tx: c, ty: r, px: c, py: r, t: 1,
+          speed: 0.04 + Math.random() * 0.035,
+          hue: Math.random() > 0.2 ? "#22c55e" : "#38bdf8"
+        });
+      }
+      if (activeSprites.length > targetAct) activeSprites.length = targetAct;
+
+      const targetRest = immatureCount > 0 ? Math.min(20, Math.max(3, Math.round(Math.log2(immatureCount + 1) * 1.5))) : 0;
+      while (restingSprites.length < targetRest) {
+        const [c, r] = REST_CELLS[Math.floor(Math.random() * REST_CELLS.length)];
+        restingSprites.push({
+          c, r,
+          ox: (Math.random() - 0.5) * 0.5,
+          oy: (Math.random() - 0.5) * 0.5,
+          phase: Math.random() * Math.PI * 2
+        });
+      }
+      if (restingSprites.length > targetRest) restingSprites.length = targetRest;
+    }
+
+    function pickNextCell(m) {
+      const opts = [];
+      for (const [dc, dr] of DIRS) {
+        const nc = m.tx + dc;
+        const nr = m.ty + dr;
+        if (nr >= 0 && nr < ROWS && nc >= 0 && nc < COLS && MAZE[nr][nc] !== 1) {
+          opts.push([nc, nr]);
+        }
+      }
+      const noBack = opts.filter(([nc, nr]) => !(nc === m.px && nr === m.py));
+      const pool = noBack.length ? noBack : opts;
+      const [nc, nr] = pool[Math.floor(Math.random() * pool.length)];
+      m.px = m.tx; m.py = m.ty; m.x = m.tx; m.y = m.ty;
+      m.tx = nc; m.ty = nr; m.t = 0;
+    }
+
+    function triggerPulse(color = "#38bdf8") {
+      pulses.push({ r: 12, alpha: 0.95, color });
+    }
+
+    function triggerWinBurst() {
+      triggerPulse("#f59e0b");
+      triggerPulse("#22c55e");
+      const rect = canvas.getBoundingClientRect();
+      const cx = rect.width / 2;
+      const cy = rect.height / 2;
+      for (let i = 0; i < 80; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const sp = 1.8 + Math.random() * 5.0;
+        particles.push({
+          x: cx, y: cy, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+          life: 1, color: i % 2 === 0 ? "#f59e0b" : "#fde047"
+        });
+      }
+    }
+
+    function showToast(text, isWin = false) {
+      const el = document.getElementById("toast");
+      document.getElementById("toast-text").textContent = text;
+      document.getElementById("toast-time").textContent = new Date().toLocaleTimeString("fr-FR");
+      el.classList.toggle("win", isWin);
+      el.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove("show"), 5500);
+    }
+
+    function drawFrame() {
+      const w = canvas.getBoundingClientRect().width;
+      const h = canvas.getBoundingClientRect().height;
+      ctx.clearRect(0, 0, w, h);
+
+      const cell = Math.min((w - 28) / COLS, (h - 28) / ROWS);
+      const ox = (w - cell * COLS) / 2;
+      const oy = (h - cell * ROWS) / 2;
+      const now = Date.now();
+
+      for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+          const x = ox + c * cell;
+          const y = oy + r * cell;
+          if (MAZE[r][c] === 1) {
+            ctx.fillStyle = "#162231";
+            ctx.fillRect(x + 1, y + 1, cell - 2, cell - 2);
+            ctx.strokeStyle = "#24364d";
+            ctx.strokeRect(x + 1, y + 1, cell - 2, cell - 2);
+          } else if (MAZE[r][c] === 3) {
+            ctx.fillStyle = "rgba(245,158,11,0.09)";
+            ctx.fillRect(x, y, cell, cell);
+          } else {
+            ctx.fillStyle = "#0b1118";
+            ctx.fillRect(x, y, cell, cell);
+          }
+        }
+      }
+
+      const cx = ox + (CHEESE_POS[0] + 0.5) * cell;
+      const cy = oy + (CHEESE_POS[1] + 0.5) * cell;
+      const glow = 16 + Math.sin(now / 320) * 5;
+      const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, glow + 12);
+      grad.addColorStop(0, "rgba(245,158,11,0.85)");
+      grad.addColorStop(1, "rgba(245,158,11,0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.arc(cx, cy, glow + 12, 0, Math.PI * 2); ctx.fill();
+      ctx.font = `${Math.round(cell * 0.74)}px sans-serif`;
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText("🧀", cx, cy + 1);
+
+      pulses = pulses.filter(p => p.alpha > 0.02);
+      for (const p of pulses) {
+        p.r += 7.0; p.alpha *= 0.972;
+        ctx.strokeStyle = p.color; ctx.globalAlpha = p.alpha; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.arc(cx, cy, p.r, 0, Math.PI * 2); ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+
+      for (const s of restingSprites) {
+        const sx = ox + (s.c + 0.5 + s.ox) * cell;
+        const sy = oy + (s.r + 0.5 + s.oy) * cell;
+        const a = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(now / 450 + s.phase));
+        ctx.globalAlpha = a;
+        ctx.fillStyle = "#f59e0b";
+        ctx.shadowColor = "#f59e0b"; ctx.shadowBlur = 7;
+        ctx.beginPath(); ctx.arc(sx, sy, Math.max(3.2, cell * 0.14), 0, Math.PI * 2); ctx.fill();
+        ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+      }
+
+      for (const m of activeSprites) {
+        m.t += m.speed;
+        if (m.t >= 1) pickNextCell(m);
+        const mx = ox + (m.x + (m.tx - m.x) * m.t + 0.5) * cell;
+        const my = oy + (m.y + (m.ty - m.y) * m.t + 0.5) * cell;
+        ctx.fillStyle = m.hue;
+        ctx.shadowColor = m.hue; ctx.shadowBlur = 8;
+        ctx.beginPath(); ctx.arc(mx, my, Math.max(3.4, cell * 0.16), 0, Math.PI * 2); ctx.fill();
+        ctx.shadowBlur = 0;
+      }
+
+      particles = particles.filter(p => p.life > 0.02);
+      for (const p of particles) {
+        p.x += p.vx; p.y += p.vy; p.life *= 0.96;
+        ctx.globalAlpha = p.life; ctx.fillStyle = p.color;
+        ctx.beginPath(); ctx.arc(p.x, p.y, 3.2, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+
+      requestAnimationFrame(drawFrame);
+    }
+    requestAnimationFrame(drawFrame);
+
+    function updateProbabilities(myMice) {
+      const netMice = Number(document.getElementById("net-mice-input").value) || 28547759;
+      if (!myMice || myMice <= 0) {
+        document.getElementById("kpi-prob").textContent = "0 %";
+        return;
+      }
+      const lambda14 = 8064 * (myMice / (netMice + myMice));
+      const p14 = (1 - Math.exp(-lambda14)) * 100;
+      const etaDays = (netMice + myMice) / (myMice * 576);
+      const etaTxt = etaDays < 2 ? `${fmt(etaDays * 24, 1)} h` : `${fmt(etaDays, 1)} j`;
+      document.getElementById("kpi-prob").textContent = `${fmt(p14, 1)} % / ${etaTxt}`;
+    }
+
+    document.getElementById("net-mice-input").addEventListener("input", () => updateProbabilities(currentActiveMice));
+    document.getElementById("btn-pulse").addEventListener("click", () => {
+      triggerPulse("#38bdf8");
+      showToast(`Simulation : scan de ${fmt(currentActiveMice || 7263)} souris sur le labyrinthe`);
+    });
+    document.getElementById("btn-win").addEventListener("click", () => {
+      triggerWinBurst();
+      showToast("🧀 BLOC LABYRINTHE TROUVÉ ! +75 CAS (simulation)", true);
+    });
+
+    async function refreshLive() {
+      try {
+        const res = await fetch(`${API_BASE}/api/live`, { cache: "no-store" });
+        const d = await res.json();
+
+        const rpcBadge = document.getElementById("badge-rpc");
+        if (d.rpc_ok) {
+          rpcBadge.textContent = `RPC :${d.rpc_port} OK`;
+          rpcBadge.className = "badge ok";
+        } else {
+          rpcBadge.textContent = "Logs seuls (RPC off)";
+          rpcBadge.className = "badge warn";
+          rpcBadge.title = d.rpc_error || "";
+        }
+
+        document.getElementById("badge-height").textContent = `Bloc #${fmt(d.height)}`;
+        document.getElementById("badge-peers").textContent = `Pairs : ${fmt(d.connections)}`;
+
+        const lockBadge = document.getElementById("badge-lock");
+        if (d.wallet_lock_state === "labyrinth") {
+          lockBadge.textContent = "Wallet : Déverrouillé (Labyrinthe)";
+          lockBadge.className = "badge ok";
+        } else if (d.wallet_lock_state === "full") {
+          lockBadge.textContent = "Wallet : Déverrouillé (complet)";
+          lockBadge.className = "badge ok";
+        } else if (d.wallet_lock_state === "unencrypted") {
+          lockBadge.textContent = "Wallet : Non chiffré";
+          lockBadge.className = "badge";
+        } else if (d.wallet_lock_state === "locked") {
+          lockBadge.textContent = "Wallet : VERROUILLÉ";
+          lockBadge.className = "badge err";
+        } else {
+          lockBadge.textContent = "Wallet : —";
+          lockBadge.className = "badge";
+        }
+
+        if (d.check_ms !== null && d.check_ms !== undefined) {
+          document.getElementById("badge-scan").textContent = `Scan : ${d.check_ms} ms (${d.threads} th)`;
+          document.getElementById("badge-scan").className = "badge ok";
+        }
+
+        currentActiveMice = d.active_mice || 0;
+        const immMice = d.immature_mice || 0;
+        syncVisualMice(currentActiveMice, immMice);
+
+        document.getElementById("kpi-mice").textContent = fmt(currentActiveMice);
+        document.getElementById("kpi-mice-sub").textContent = d.next_expire
+          ? `Prochaine fin : ${d.next_expire.time_left_str} (${fmt(d.next_expire.count)} souris)`
+          : `${fmt(d.bct_count)} lots BCT suivis`;
+
+        document.getElementById("kpi-immature-mice").textContent = fmt(immMice);
+        document.getElementById("kpi-prep-sub").textContent = d.next_mature
+          ? `Prêt dans : ${d.next_mature.time_left_str} (+${fmt(d.next_mature.count)} souris)`
+          : (immMice > 0 ? "Maturation en cours" : "Aucun lot en attente");
+
+        document.getElementById("kpi-balance").textContent =
+          d.balance !== null ? `${fmt(d.balance, 2)} CAS` : "—";
+        document.getElementById("kpi-rewards").textContent =
+          `${fmt(d.blocks_found)} bloc(s) · ${fmt(d.total_rewards, 2)} CAS gagnés`;
+
+        if (d.network_mature) {
+          document.getElementById("net-mice-input").value = d.network_mature;
+        }
+        document.getElementById("kpi-gindex").textContent =
+          d.global_index !== null && d.global_index !== undefined ? ` · Index ${fmt(d.global_index)}` : "";
+        updateProbabilities(currentActiveMice);
+
+        if (d.height && lastHeight !== null && d.height > lastHeight) {
+          triggerPulse("#38bdf8");
+          showToast(`Nouveau bloc #${fmt(d.height)} — ${fmt(d.mice_checked_log || currentActiveMice)} souris testées (${d.check_ms ?? "?"} ms)`);
+        }
+        lastHeight = d.height;
+
+        if (lastBlocksFound !== null && d.blocks_found > lastBlocksFound) {
+          triggerWinBurst();
+          showToast("🧀 BLOC TROUVÉ ! +75 CAS détecté sur ton nœud !", true);
+        }
+        lastBlocksFound = d.blocks_found;
+
+        const logsEl = document.getElementById("logs");
+        const atBottom = logsEl.scrollHeight - logsEl.scrollTop - logsEl.clientHeight < 40;
+        logsEl.innerHTML = (d.logs || []).map(line => {
+          let cls = "log-line";
+          if (line.includes("UpdateTip")) cls += " tip";
+          else if (line.includes("BusyMice") || line.includes("Mice at work")) cls += " mice";
+          else if (line.toLowerCase().includes("error")) cls += " err";
+          return `<div class="${cls}">${escapeHtml(line)}</div>`;
+        }).join("");
+        if (atBottom) logsEl.scrollTop = logsEl.scrollHeight;
+
+        const tbody = document.getElementById("bct-body");
+        if (d.bcts && d.bcts.length) {
+          const nbImm = d.bcts.filter(b => b.phase === "immature").length;
+          const nbMat = d.bcts.filter(b => b.phase === "mature").length;
+          document.getElementById("bct-summary").textContent =
+            `${d.bcts.length} lots (${nbImm} en maturation · ${nbMat} actifs · coût ${fmt(d.total_cost, 2)} CAS)`;
+
+          tbody.innerHTML = d.bcts.map(b => {
+            const isImm = b.phase === "immature";
+            const isExp = b.phase === "expired";
+            const pillCls = isImm ? "immature" : (isExp ? "expired" : "");
+            const pillTxt = isImm ? "En maturation" : (isExp ? "Expiré" : "Active");
+            const prefix = isImm ? "Prêt dans " : (isExp ? "Terminé" : "Reste ");
+            const blocksTxt = b.blocks_left !== null ? ` (${fmt(b.blocks_left)} blocs)` : "";
+            const barHtml = b.progress_pct !== null
+              ? `<div class="bar-wrap"><div class="bar-fill ${isImm ? "immature" : ""}" style="width:${b.progress_pct}%"></div></div>`
+              : "";
+
+            return `<tr>
+              <td><span class="pill ${pillCls}">${pillTxt}</span></td>
+              <td><strong>${fmt(b.count)}</strong></td>
+              <td>
+                <div>${isExp ? "Terminé" : `${prefix}<strong>${escapeHtml(b.time_left_str)}</strong><span class="muted">${blocksTxt}</span>`}</div>
+                ${barHtml}
+              </td>
+              <td>${fmt(b.cost, 2)}</td>
+              <td>${fmt(b.blocks_found)}</td>
+              <td>${fmt(b.rewards, 2)} CAS</td>
+              <td class="muted" title="${escapeHtml(b.txid)}">${escapeHtml(String(b.txid).slice(0, 14))}…</td>
+            </tr>`;
+          }).join("");
+        } else {
+          document.getElementById("bct-summary").textContent = "Aucun lot BCT reçu";
+          tbody.innerHTML = `<tr><td colspan="7" class="muted">En attente de <code>getlabyrinthinfo</code>...</td></tr>`;
+        }
+
+        document.getElementById("last-refresh").textContent = `Maj : ${new Date().toLocaleTimeString("fr-FR")}`;
+      } catch (e) {
+        const rpcBadge = document.getElementById("badge-rpc");
+        rpcBadge.textContent = "Proxy 8067 injoignable";
+        rpcBadge.className = "badge err";
+      }
+    }
+
+    refreshLive();
+    setInterval(refreshLive, 3000);
+  </script>
+</body>
+</html>
