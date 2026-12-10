@@ -5,7 +5,7 @@ Nom du script   : cascoin_labyrinth_proxy.py
 Identification  : cascoin_labyrinth_proxy (client_name Redis)
 Rôle            : Pont HTTP local (port 8067) calibré sur les champs exacts de
                   Cascoin Core v3.3.0.0 (getlabyrinthinfo, getnetworklabyrinthinfo,
-                  getmousecost, walletcandecryptrialto + debug.log).
+                  getmousecost + debug.log).
 Dépendances     : Bibliothèque standard Python 3 (Redis optionnel).
 ===============================================================================
 """
@@ -20,22 +20,31 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlparse
 
 HOST = "127.0.0.1"
 PORT = 8067
 POLL_INTERVAL_SEC = 4.0
 NET_LAB_INTERVAL_SEC = 20.0
 RPC_TIMEOUT_SEC = 8.0
+REDIS_RETRY_SEC = 60.0
 
 CASCOIN_DIR = Path.home() / ".cascoin"
 CONF_PATH = CASCOIN_DIR / "cascoin.conf"
+COOKIE_PATH = CASCOIN_DIR / ".cookie"
 DEBUG_LOG_PATH = CASCOIN_DIR / "debug.log"
 HTML_PATH = Path(__file__).resolve().parent / "index.html"
+
+DEFAULT_RPC_PORT = 62457
 
 # Constantes Cascoin Core v3.3 (75 s / bloc)
 BLOCK_SECONDS = 75
 MATURATION_BLOCKS_REF = 1152
 ACTIVE_LIFESPAN_BLOCKS_REF = 16128
+# Ratio on-chain : 75 % de blocs Labyrinthe / 25 % PoW (864 blocs Labyrinthe / jour)
+LABYRINTH_SHARE = 0.75
+
+ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 
 REDIS_HOST = "127.0.0.1"
 REDIS_PORT = 6379
@@ -50,105 +59,21 @@ RE_UPDATE_TIP = re.compile(
 LOG_KEYWORDS = ("UpdateTip", "Labyrinth", "BusyMice", "BCTDatabase", "TestBlockValidity", "Mined", "ERROR")
 
 
-def init_redis():
+# --------------------------------------------------------------------------- #
+# Utilitaires
+# --------------------------------------------------------------------------- #
+def _int(v, default=0):
     try:
-        import redis  # type: ignore
-
-        client = redis.Redis(
-            host=REDIS_HOST,
-            port=REDIS_PORT,
-            decode_responses=True,
-            client_name=REDIS_CLIENT_NAME,
-            socket_connect_timeout=1,
-            socket_timeout=1,
-        )
-        client.ping()
-        return client
-    except Exception:
-        return None
+        return int(v)
+    except (TypeError, ValueError):
+        return default
 
 
-REDIS_CLIENT = init_redis()
-CACHE_LOCK = threading.Lock()
-NET_LAB_CACHE = {"ts": 0.0, "data": None, "mouse_cost": 0.02}
-LATEST_PAYLOAD = {
-    "timestamp": int(time.time()),
-    "rpc_ok": False,
-    "rpc_error": "Initialisation...",
-    "rpc_port": 22223,
-    "height": None,
-    "connections": None,
-    "balance": None,
-    "immature_balance": None,
-    "wallet_lock_state": "unknown",
-    "active_mice": 0,
-    "immature_mice": 0,
-    "bct_count": 0,
-    "blocks_found": 0,
-    "total_cost": 0.0,
-    "total_rewards": 0.0,
-    "next_mature": None,
-    "next_expire": None,
-    "threads": None,
-    "check_ms": None,
-    "network_mature": None,
-    "network_immature": None,
-    "global_index": None,
-    "cheese_stash": None,
-    "mouse_cost": 0.02,
-    "bcts": [],
-    "logs": [],
-}
-
-
-def load_rpc_config():
-    cfg = {
-        "rpcuser": os.environ.get("CAS_RPC_USER", ""),
-        "rpcpassword": os.environ.get("CAS_RPC_PASS", ""),
-        "rpcport": int(os.environ.get("CAS_RPC_PORT", "62457")),
-        "rpchost": os.environ.get("CAS_RPC_HOST", "127.0.0.1"),
-    }
-    if CONF_PATH.exists():
-        try:
-            for raw_line in CONF_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                k, v = k.strip().lower(), v.strip()
-                if k == "rpcuser":
-                    cfg["rpcuser"] = v
-                elif k == "rpcpassword":
-                    cfg["rpcpassword"] = v
-                elif k == "rpcport" and v.isdigit():
-                    cfg["rpcport"] = int(v)
-        except OSError:
-            pass
-    return cfg
-
-
-def rpc_call(cfg, method, params=None, timeout=RPC_TIMEOUT_SEC):
-    if not cfg["rpcuser"] or not cfg["rpcpassword"]:
-        return None, "rpcuser/rpcpassword absents de ~/.cascoin/cascoin.conf"
-    url = f"http://{cfg['rpchost']}:{cfg['rpcport']}/"
-    payload = json.dumps({"jsonrpc": "1.0", "id": "cockpit", "method": method, "params": params or []}).encode("utf-8")
-    token = base64.b64encode(f"{cfg['rpcuser']}:{cfg['rpcpassword']}".encode("utf-8")).decode("ascii")
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={"Content-Type": "text/plain", "Authorization": f"Basic {token}"},
-        method="POST",
-    )
+def _float(v, default=0.0):
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if body.get("error"):
-                return None, str(body["error"])
-            return body.get("result"), None
-    except urllib.error.HTTPError as e:
-        return None, f"HTTP {e.code}"
-    except Exception as e:
-        return None, str(e)
+        return float(v)
+    except (TypeError, ValueError):
+        return default
 
 
 def format_duration(seconds):
@@ -164,6 +89,122 @@ def format_duration(seconds):
     return f"{mins}m"
 
 
+# --------------------------------------------------------------------------- #
+# Redis (optionnel, reconnexion périodique)
+# --------------------------------------------------------------------------- #
+_redis_state = {"client": None, "last_try": 0.0}
+
+
+def get_redis():
+    if _redis_state["client"] is not None:
+        return _redis_state["client"]
+    now = time.time()
+    if now - _redis_state["last_try"] < REDIS_RETRY_SEC:
+        return None
+    _redis_state["last_try"] = now
+    try:
+        import redis  # type: ignore
+
+        client = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            decode_responses=True,
+            client_name=REDIS_CLIENT_NAME,
+            socket_connect_timeout=1,
+            socket_timeout=1,
+        )
+        client.ping()
+        _redis_state["client"] = client
+        return client
+    except Exception:
+        return None
+
+
+def redis_publish(payload):
+    client = get_redis()
+    if client is None:
+        return
+    try:
+        client.set("cascoin:labyrinth:live", json.dumps(payload), ex=30)
+    except Exception:
+        _redis_state["client"] = None  # on retentera plus tard
+
+
+# --------------------------------------------------------------------------- #
+# RPC
+# --------------------------------------------------------------------------- #
+def load_rpc_config():
+    cfg = {
+        "rpcuser": os.environ.get("CAS_RPC_USER", ""),
+        "rpcpassword": os.environ.get("CAS_RPC_PASS", ""),
+        "rpcport": _int(os.environ.get("CAS_RPC_PORT"), DEFAULT_RPC_PORT),
+        "rpchost": os.environ.get("CAS_RPC_HOST", "127.0.0.1"),
+    }
+    if CONF_PATH.exists():
+        try:
+            for raw_line in CONF_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith(("#", "[")) or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k, v = k.strip().lower(), v.strip()
+                if k == "rpcuser":
+                    cfg["rpcuser"] = v
+                elif k == "rpcpassword":
+                    cfg["rpcpassword"] = v
+                elif k == "rpcport" and v.isdigit():
+                    cfg["rpcport"] = int(v)
+                elif k == "rpcconnect" and v:
+                    cfg["rpchost"] = v
+        except OSError:
+            pass
+
+    # Repli sur l'authentification par cookie
+    if (not cfg["rpcuser"] or not cfg["rpcpassword"]) and COOKIE_PATH.exists():
+        try:
+            user, pwd = COOKIE_PATH.read_text(encoding="utf-8").strip().split(":", 1)
+            cfg["rpcuser"], cfg["rpcpassword"] = user, pwd
+        except (OSError, ValueError):
+            pass
+    return cfg
+
+
+def rpc_call(cfg, method, params=None, timeout=RPC_TIMEOUT_SEC):
+    if not cfg["rpcuser"] or not cfg["rpcpassword"]:
+        return None, "Identifiants RPC absents (cascoin.conf ou .cookie)"
+    url = f"http://{cfg['rpchost']}:{cfg['rpcport']}/"
+    payload = json.dumps({"jsonrpc": "1.0", "id": "cockpit", "method": method, "params": params or []}).encode("utf-8")
+    token = base64.b64encode(f"{cfg['rpcuser']}:{cfg['rpcpassword']}".encode("utf-8")).decode("ascii")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "text/plain", "Authorization": f"Basic {token}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        # Le nœud renvoie HTTP 500 + JSON avec le vrai message d'erreur
+        try:
+            err = json.loads(e.read().decode("utf-8", errors="replace")).get("error") or {}
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            return None, f"{method} : {msg or f'HTTP {e.code}'}"
+        except Exception:
+            return None, f"{method} : HTTP {e.code}"
+    except Exception as e:
+        return None, f"{method} : {e}"
+
+    err = body.get("error")
+    if err:
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        return None, f"{method} : {msg}"
+    return body.get("result"), None
+
+
+# --------------------------------------------------------------------------- #
+# debug.log
+# --------------------------------------------------------------------------- #
 def parse_debug_log(max_bytes=131072):
     data = {
         "mice_checked": None,
@@ -186,7 +227,7 @@ def parse_debug_log(max_bytes=131072):
 
     lines = chunk.splitlines()
     if size > max_bytes and lines:
-        lines = lines[1:]
+        lines = lines[1:]  # première ligne probablement tronquée
 
     filtered = []
     for line in lines:
@@ -206,59 +247,137 @@ def parse_debug_log(max_bytes=131072):
     return data
 
 
+# --------------------------------------------------------------------------- #
+# Lots BCT
+# --------------------------------------------------------------------------- #
 def normalize_bct(item):
     raw_status = str(item.get("mouse_status", "unknown")).strip().lower()
     if raw_status in ("immature", "resting"):
         phase = "immature"
+    elif raw_status in ("mature", "active", "adventure"):
+        phase = "mature"
     elif raw_status in ("dead", "expired"):
         phase = "expired"
     else:
-        phase = "mature"
+        phase = "unknown"
 
-    total_blocks_left = int(item.get("blocks_left", 0))
+    total_blocks_left = _int(item.get("blocks_left"), 0)
 
-    # Dans Cascoin v3.3, blocks_left = blocs jusqu'à expiration finale (16128 = seuil mature)
+    # Cascoin v3.3 : blocks_left = blocs jusqu'à l'expiration finale.
+    # Un lot immature a donc blocks_left > 16128 (ex. 16450 -> 322 blocs avant maturité).
+    # Repli défensif si une version renvoyait directement les blocs avant maturité.
     if phase == "immature":
-        phase_blocks_left = max(0, total_blocks_left - ACTIVE_LIFESPAN_BLOCKS_REF)
-        progress_pct = round(max(0.0, min(100.0, (MATURATION_BLOCKS_REF - phase_blocks_left) / MATURATION_BLOCKS_REF * 100.0)), 1)
+        if total_blocks_left > ACTIVE_LIFESPAN_BLOCKS_REF:
+            phase_blocks_left = total_blocks_left - ACTIVE_LIFESPAN_BLOCKS_REF
+        else:
+            phase_blocks_left = total_blocks_left
+        phase_blocks_left = min(phase_blocks_left, MATURATION_BLOCKS_REF)
+        progress_pct = round((MATURATION_BLOCKS_REF - phase_blocks_left) / MATURATION_BLOCKS_REF * 100.0, 1)
     elif phase == "mature":
-        phase_blocks_left = max(0, total_blocks_left)
-        progress_pct = round(max(0.0, min(100.0, phase_blocks_left / ACTIVE_LIFESPAN_BLOCKS_REF * 100.0)), 1)
+        phase_blocks_left = max(0, min(total_blocks_left, ACTIVE_LIFESPAN_BLOCKS_REF))
+        progress_pct = round(phase_blocks_left / ACTIVE_LIFESPAN_BLOCKS_REF * 100.0, 1)
     else:
         phase_blocks_left = 0
-        progress_pct = 0.0
+        progress_pct = None
 
     return {
         "txid": str(item.get("txid", "")),
-        "count": int(item.get("mice_count", 0)),
+        "count": _int(item.get("mice_count"), 0),
         "status": raw_status,
         "phase": phase,
         "blocks_left": phase_blocks_left,
         "total_blocks_left": total_blocks_left,
         "time_left_str": format_duration(phase_blocks_left * BLOCK_SECONDS),
         "progress_pct": progress_pct,
-        "cost": float(item.get("mice_fee_paid", 0.0)),
-        "rewards": float(item.get("rewards_paid", 0.0)),
-        "blocks_found": int(item.get("blocks_found", 0)),
+        "cost": _float(item.get("mice_fee_paid")),
+        "rewards": _float(item.get("rewards_paid")),
+        "profit": _float(item.get("profit")),
+        "blocks_found": _int(item.get("blocks_found"), 0),
+        "community_contrib": bool(item.get("community_contrib", False)),
         "address": str(item.get("cheese_address", "")),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Collecte
+# --------------------------------------------------------------------------- #
+NET_LAB_CACHE = {"ts": 0.0, "data": None, "mouse_cost": None}
+
+
+def base_payload(cfg, log_data):
+    return {
+        "timestamp": int(time.time()),
+        "rpc_ok": False,
+        "rpc_error": None,
+        "rpc_port": cfg["rpcport"],
+        "height": log_data["log_height"],
+        "connections": None,
+        "balance": None,
+        "immature_balance": None,
+        "wallet_lock_state": "unknown",
+        "active_mice": log_data["mice_checked"],
+        "immature_mice": None,
+        "mice_checked_log": log_data["mice_checked"],
+        "bct_count": None,
+        "blocks_found": None,
+        "total_cost": None,
+        "total_rewards": None,
+        "next_mature": None,
+        "next_expire": None,
+        "threads": log_data["threads"],
+        "check_ms": log_data["check_ms"],
+        "last_scan_time": log_data["last_scan_time"],
+        "network_mature": None,
+        "network_immature": None,
+        "global_index": None,
+        "cheese_stash": None,
+        "mouse_cost": NET_LAB_CACHE["mouse_cost"],
+        "constants": {
+            "block_seconds": BLOCK_SECONDS,
+            "maturation_blocks": MATURATION_BLOCKS_REF,
+            "lifespan_blocks": ACTIVE_LIFESPAN_BLOCKS_REF,
+            "labyrinth_share": LABYRINTH_SHARE,
+        },
+        "bcts": [],
+        "logs": log_data["recent_logs"],
     }
 
 
 def collect_live_data():
     cfg = load_rpc_config()
     log_data = parse_debug_log()
+    payload = base_payload(cfg, log_data)
 
     bc_info, bc_err = rpc_call(cfg, "getblockchaininfo")
+    if not isinstance(bc_info, dict):
+        # Nœud injoignable : on s'arrête là (pas d'empilement de timeouts)
+        payload["rpc_error"] = bc_err
+        return payload
+
+    payload["rpc_ok"] = True
+    payload["height"] = bc_info.get("blocks")
+
     net_info, _ = rpc_call(cfg, "getnetworkinfo")
     wallet_info, _ = rpc_call(cfg, "getwalletinfo")
-    can_decrypt_rialto, _ = rpc_call(cfg, "walletcandecryptrialto")
+    if isinstance(net_info, dict):
+        payload["connections"] = net_info.get("connections")
+    if isinstance(wallet_info, dict):
+        payload["balance"] = wallet_info.get("balance")
+        payload["immature_balance"] = wallet_info.get("immature_balance")
+        unlocked_until = wallet_info.get("unlocked_until")
+        if unlocked_until is None:
+            payload["wallet_lock_state"] = "unencrypted"
+        elif _int(unlocked_until) > 0:
+            payload["wallet_lock_state"] = "unlocked"
+        else:
+            # unlocked_until = 0 : verrouillé, sauf si ouvert via
+            # walletpassphrase_labyrinth_rialto (Labyrinthe + Rialto uniquement)
+            can_lab, _ = rpc_call(cfg, "walletcandecryptrialto")
+            payload["wallet_lock_state"] = "labyrinth" if can_lab is True else "locked"
 
-    rpc_ok = bc_info is not None
-    height = bc_info.get("blocks") if rpc_ok else log_data["log_height"]
-
-    # Cache 20 s pour les stats réseau Labyrinthe + coût d'une souris
+    # Stats réseau Labyrinthe + coût d'une souris (cache 20 s)
     now = time.time()
-    if rpc_ok and (now - NET_LAB_CACHE["ts"] >= NET_LAB_INTERVAL_SEC or NET_LAB_CACHE["data"] is None):
+    if now - NET_LAB_CACHE["ts"] >= NET_LAB_INTERVAL_SEC or NET_LAB_CACHE["data"] is None:
         net_lab, _ = rpc_call(cfg, "getnetworklabyrinthinfo", [False], timeout=10.0)
         mc_res, _ = rpc_call(cfg, "getmousecost")
         if isinstance(net_lab, dict):
@@ -270,88 +389,55 @@ def collect_live_data():
     net_lab = NET_LAB_CACHE["data"] or {}
     mouse_cost = NET_LAB_CACHE["mouse_cost"]
     network_mature = net_lab.get("mature_mice_count")
-    network_immature = net_lab.get("immature_mice_count")
-    cheese_pot_sat = net_lab.get("cheese_pot")
-    cheese_stash = (cheese_pot_sat / 1e8) if isinstance(cheese_pot_sat, (int, float)) else None
+    cheese_stash = net_lab.get("cheese_pot")  # déjà en CAS
+    cheese_stash = float(cheese_stash) if isinstance(cheese_stash, (int, float)) else None
 
-    global_index = None
-    if isinstance(network_mature, (int, float)) and cheese_stash and cheese_stash > 0:
-        global_index = round((network_mature * mouse_cost) / cheese_stash * 100.0)
+    payload["network_mature"] = network_mature
+    payload["network_immature"] = net_lab.get("immature_mice_count")
+    payload["cheese_stash"] = cheese_stash
+    payload["mouse_cost"] = mouse_cost
+    if isinstance(network_mature, (int, float)) and mouse_cost and cheese_stash and cheese_stash > 0:
+        payload["global_index"] = round((network_mature * mouse_cost) / cheese_stash * 100.0)
 
-    # Lots BCT et résumé du portefeuille
-    lab_info, _ = rpc_call(cfg, "getlabyrinthinfo", [False]) if rpc_ok else (None, None)
-    summary = lab_info.get("summary", {}) if isinstance(lab_info, dict) else {}
-    raw_mice = lab_info.get("mice", []) if isinstance(lab_info, dict) else []
+    # Lots BCT du portefeuille
+    lab_info, lab_err = rpc_call(cfg, "getlabyrinthinfo", [False])
+    if not isinstance(lab_info, dict):
+        payload["rpc_error"] = lab_err
+        return payload
 
-    bcts = [normalize_bct(x) for x in raw_mice]
-    order_map = {"immature": 0, "mature": 1, "expired": 2}
+    summary = lab_info.get("summary") or {}
+    bcts = [normalize_bct(x) for x in (lab_info.get("mice") or []) if isinstance(x, dict)]
+    order_map = {"immature": 0, "mature": 1, "unknown": 2, "expired": 3}
     bcts.sort(key=lambda b: (order_map.get(b["phase"], 9), b["blocks_left"]))
-
-    active_mice = int(summary.get("mature_mice", log_data["mice_checked"] or 0))
-    immature_mice = int(summary.get("immature_mice", 0))
 
     immature_lots = [b for b in bcts if b["phase"] == "immature"]
     mature_lots = [b for b in bcts if b["phase"] == "mature"]
-    next_mature = immature_lots[0] if immature_lots else None
-    next_expire = mature_lots[0] if mature_lots else None
 
-    unlocked_until = wallet_info.get("unlocked_until") if isinstance(wallet_info, dict) else None
-    if not rpc_ok:
-        wallet_lock_state = "unknown"
-    elif unlocked_until is None:
-        wallet_lock_state = "unencrypted"
-    elif unlocked_until > 0:
-        wallet_lock_state = "full"
-    elif can_decrypt_rialto is True:
-        wallet_lock_state = "labyrinth"
-    else:
-        wallet_lock_state = "locked"
+    def short(b):
+        return {"count": b["count"], "blocks_left": b["blocks_left"], "time_left_str": b["time_left_str"]} if b else None
 
-    payload = {
-        "timestamp": int(time.time()),
-        "rpc_ok": rpc_ok,
-        "rpc_error": bc_err,
-        "rpc_port": cfg["rpcport"],
-        "height": height,
-        "connections": net_info.get("connections") if isinstance(net_info, dict) else None,
-        "balance": wallet_info.get("balance") if isinstance(wallet_info, dict) else None,
-        "immature_balance": wallet_info.get("immature_balance") if isinstance(wallet_info, dict) else None,
-        "wallet_lock_state": wallet_lock_state,
-        "active_mice": active_mice,
-        "immature_mice": immature_mice,
-        "mice_checked_log": log_data["mice_checked"],
+    payload.update({
+        "active_mice": _int(summary.get("mature_mice"), sum(b["count"] for b in mature_lots)),
+        "immature_mice": _int(summary.get("immature_mice"), sum(b["count"] for b in immature_lots)),
         "bct_count": len(bcts),
-        "blocks_found": int(summary.get("blocks_found", 0)),
-        "total_cost": float(summary.get("mice_fee_paid", 0.0)),
-        "total_rewards": float(summary.get("rewards_paid", 0.0)),
-        "next_mature": {
-            "count": next_mature["count"],
-            "blocks_left": next_mature["blocks_left"],
-            "time_left_str": next_mature["time_left_str"],
-        } if next_mature else None,
-        "next_expire": {
-            "count": next_expire["count"],
-            "blocks_left": next_expire["blocks_left"],
-            "time_left_str": next_expire["time_left_str"],
-        } if next_expire else None,
-        "threads": log_data["threads"],
-        "check_ms": log_data["check_ms"],
-        "network_mature": network_mature,
-        "network_immature": network_immature,
-        "global_index": global_index,
-        "cheese_stash": cheese_stash,
-        "mouse_cost": mouse_cost,
+        "blocks_found": _int(summary.get("blocks_found"), sum(b["blocks_found"] for b in bcts)),
+        "total_cost": _float(summary.get("mice_fee_paid"), sum(b["cost"] for b in bcts)),
+        "total_rewards": _float(summary.get("rewards_paid"), sum(b["rewards"] for b in bcts)),
+        "next_mature": short(immature_lots[0] if immature_lots else None),
+        "next_expire": short(mature_lots[0] if mature_lots else None),
         "bcts": bcts,
-        "logs": log_data["recent_logs"],
-    }
-
-    if REDIS_CLIENT is not None:
-        try:
-            REDIS_CLIENT.set("cascoin:labyrinth:live", json.dumps(payload), ex=30)
-        except Exception:
-            pass
-
+    })
     return payload
+
+
+# --------------------------------------------------------------------------- #
+# Boucle de fond
+# --------------------------------------------------------------------------- #
+CACHE_LOCK = threading.Lock()
+_init_cfg = load_rpc_config()
+LATEST_PAYLOAD = base_payload(_init_cfg, parse_debug_log())
+LATEST_PAYLOAD["rpc_error"] = "Initialisation..."
+COLLECTOR_STATE = {"last_error": None}
 
 
 def background_collector(stop_event):
@@ -359,13 +445,19 @@ def background_collector(stop_event):
     while not stop_event.is_set():
         try:
             fresh = collect_live_data()
+            COLLECTOR_STATE["last_error"] = None
+            redis_publish(fresh)
             with CACHE_LOCK:
                 LATEST_PAYLOAD = fresh
         except Exception as e:
+            COLLECTOR_STATE["last_error"] = str(e)
             print(f"[WARN] Erreur collecte : {e}")
         stop_event.wait(POLL_INTERVAL_SEC)
 
 
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -375,13 +467,19 @@ class CockpitHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
 
-    def _send_json(self, status, obj):
-        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    def _host_ok(self):
+        # Protection contre le DNS rebinding
+        return self.headers.get("Host", "") in ALLOWED_HOSTS
+
+    def _send(self, status, raw, ctype):
         try:
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            # CORS uniquement pour la page ouverte en file:// (Origin: null)
+            if self.headers.get("Origin") == "null":
+                self.send_header("Access-Control-Allow-Origin", "null")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -389,25 +487,26 @@ class CockpitHandler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
-        if self.path.startswith("/api/live"):
-            with CACHE_LOCK:
-                snapshot = LATEST_PAYLOAD
-            self._send_json(200, snapshot)
+        if not self._host_ok():
+            self.send_error(403, "Host refusé")
             return
 
-        if self.path in ("/", "/index.html"):
+        path = urlparse(self.path).path
+
+        if path == "/api/live":
+            with CACHE_LOCK:
+                snapshot = dict(LATEST_PAYLOAD)
+            snapshot["collector_error"] = COLLECTOR_STATE["last_error"]
+            snapshot["server_time"] = int(time.time())
+            raw = json.dumps(snapshot, ensure_ascii=False).encode("utf-8")
+            self._send(200, raw, "application/json; charset=utf-8")
+            return
+
+        if path in ("/", "/index.html"):
             if not HTML_PATH.exists():
                 self.send_error(404, "index.html introuvable")
                 return
-            raw = HTML_PATH.read_bytes()
-            try:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send(200, HTML_PATH.read_bytes(), "text/html; charset=utf-8")
             return
 
         self.send_error(404, "Route inconnue")
@@ -418,7 +517,7 @@ if __name__ == "__main__":
     threading.Thread(target=background_collector, args=(stop_event,), daemon=True).start()
     server = ReusableThreadingHTTPServer((HOST, PORT), CockpitHandler)
     print(f"[OK] Cockpit Labyrinthe Cascoin v3.3.0.0 actif sur http://{HOST}:{PORT}")
-    print(f"     Redis ({REDIS_CLIENT_NAME}) : {'connecté' if REDIS_CLIENT else 'inactif'}")
+    print(f"     Redis ({REDIS_CLIENT_NAME}) : {'connecté' if get_redis() else 'inactif'}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
